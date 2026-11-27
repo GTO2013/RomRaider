@@ -23,611 +23,645 @@ import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.LinkedList;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
 
 import org.apache.log4j.Logger;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
-import org.w3c.dom.Node;
 
-import com.romraider.Settings.Endian;
-import com.romraider.xml.RomAttributeParser;
-
+/*
+ * Converts the binary definition files of the JET Dynamic Spectrum Tuner (.jdf)
+ * and the CATS Tuner (.vdf) to a RomRaider definition.
+ *
+ * File layout (all values little endian):
+ *   0x0000  header, 0x25E0 bytes
+ *           0x0004 u16       number of table records
+ *           0x0008 char[15]  definition name
+ *           0x001C u16       layout of the diagnostics, see dtcMode
+ *           0x020E char[20]  name of the axis label file (.tff) next to the definition
+ *           0x0222 4 x 25 category names of 40 chars each (switches, constants, tables, diagnostics)
+ *           0x11C2 3 x 25 u16 number of records per category (switches, constants, diagnostics)
+ *   0x25E0  records, the first byte of each one is its type
+ *   end - 52 * tables
+ *           u16 per table record: index of its table category, starting at 1
+ *           char[50] per table record: menu name
+ *
+ * The data in the ROM is big endian and the addresses are offsets in the binary.
+ */
 public class VDFConversionLayer extends ConversionLayer {
-	// protected static final ResourceBundle rb = new ResourceUtil().getBundle(
-	// VDFConversionLayer.class.getName());
-	private static final Logger LOGGER = Logger.getLogger(VDFConversionLayer.class);
-	Node romIDNode;
-	Node romNode;
-
-	final private static byte TYPE_SWITCH = 0x1; // 0x230 Size
-	final private static byte TYPE_SCALAR = 0x2; // 0x279 Size
-	final private static byte TYPE_3D_TABLE = 0x4; // 0x2BC Size, Short Unsigned?
-	final private static byte TYPE_3D_TABLE_BYTE_SIGNED = 0x6; // 0x2BC Size
-	final private static byte TYPE_3D_TABLE_SHORT_SIGNED = 0x7; // 0x2BC Size
-	final private static byte TYPE_3D_TABLE_FLOAT = 0xE; // 0x2BC Size
-	final private static byte TYPE_3D_TABLE_BYTE_UNSIGNED = 0x3; // 0x2BC Size
-	final private static byte TYPE_DTC = 0x9; // 0x234
-
-	private static int START_FILE_OFFSET = 0x1ED;
-	private static int START_OFFSET = 0x25E0;
-	private static int START_OFFSET_TTFNAME = 0x20E;
-	private static int SWITCHES_CATEGORY_START_OFFSET = 0x222;
-	private static int CONSTANT_CATEGORY_START_OFFSET = 0x60A;
-	private static int TABLE_CATEGORY_START_OFFSET = 0x9F2;
-	private static int DIAGNOSTICS_CATEGORY_START_OFFSET = 0xDDA;
-
-	private static int START_CATEGORY_COUNT = 0x11C2;
-
-	ArrayList<String> allAxis = new ArrayList<String>();
-	private LinkedList<String> switchCategories = new LinkedList<String>();
-	private LinkedList<String> constantCategories = new LinkedList<String>();
-	private LinkedList<String> tableCategories = new LinkedList<String>();
-	private LinkedList<String> diagnosticCategories = new LinkedList<String>();
-
-	private ArrayList<Integer> switchCategoriesCount = new ArrayList<Integer>();
-	private ArrayList<Integer> constantCategoriesCount = new ArrayList<Integer>();
-	private ArrayList<Integer> diagnosticCategoriesCount = new ArrayList<Integer>();
-
-	int countSwitches = 0;
-	int countScalars = 0;
-	int countDTCs = 0;
-	int lastTableAddress = 0;
-
-	private LinkedList<Element> createdTables = new LinkedList<Element>();
-
-	@Override
-	public String getDefinitionPickerInfo() {
-		return "";
-		// return rb.getString("LOADINGWARNING");
-	}
-
-	@Override
-	public String getRegexFileNameFilter() {
-		return "^.*(vdf|jdf)";
-	}
-
-	@Override
-	public Document convertToDocumentTree(File f) throws Exception {
-		// Read file into byte array
-		byte[] fileData = new byte[(int) f.length()];
-		DataInputStream dis = new DataInputStream(new FileInputStream(f));
-		dis.readFully(fileData);
-		dis.close();
-
-		// Create new RR document
-		DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
-		DocumentBuilder docBuilder = factory.newDocumentBuilder();
-		Document doc = docBuilder.newDocument();
-		FileInputStream fileStream = null;
-
-		try {
-			fileStream = new FileInputStream(f);
-			doc = parseVDFFile(f, fileData, doc);
-		} catch (IOException e) {
-			e.printStackTrace();
-		} finally {
-			try {
-				if (fileStream != null)
-					fileStream.close();
-			} catch (IOException e) {
-				e.printStackTrace();
-			}
-		}
-		return doc;
-	}
-
-	private Node createStartDocument(byte[] data, Document doc) throws IOException {
-		Node roms = doc.createElement("roms");
-		romNode = doc.createElement("rom");
-		romIDNode = doc.createElement("romid");
-
-		Node idAddress = doc.createElement("internalidaddress");
-		Node idString = doc.createElement("internalidstring");
-		idString.setTextContent("force");
-		idAddress.setTextContent("-1");
-
-		Node offset = doc.createElement("offset");
-		offset.setTextContent("0x" + Integer.toHexString(
-				(int) RomAttributeParser.parseByteValue(data, Endian.LITTLE, START_FILE_OFFSET, 2, false)));
-
-		// Read the definition name
-		byte[] nameArray = Arrays.copyOfRange(data, 0x8, 0x8 + 0xF);
-		String definitionName = new String(nameArray).trim();
-		Node xmlID = doc.createElement("xmlid");
-		xmlID.setTextContent(definitionName);
-
-		romIDNode.appendChild(idAddress);
-		romIDNode.appendChild(idString);
-		romIDNode.appendChild(offset);
-		romIDNode.appendChild(xmlID);
-
-		romNode.appendChild(romIDNode);
-		roms.appendChild(romNode);
-		doc.appendChild(roms);
-
-		return romNode;
-	}
-
-	private String getCurrentCategory(LinkedList<String> categories, ArrayList<Integer> categoryCount, int index) {
-
-		for (int i = 0; i < categoryCount.size(); i++) {
-			if (index < categoryCount.get(i)) {
-				return categories.get(i);
-			}
-		}
-		return "";
-
-	}
-
-	private Node parseSwitch(Document doc, byte[] data) {
-		long adr = RomAttributeParser.parseByteValue(data, Endian.LITTLE, 54, 0x4, false);
-		// long mask = RomAttributeParser.parseByteValue(data, Endian.LITTLE, 58, 0x1,
-		// false);
-		// long offValue = RomAttributeParser.parseByteValue(data, Endian.LITTLE, 59,
-		// 0x1, false);
-		String name = new String(data, 4, 0x32).trim();
-
-		if (name.isEmpty())
-			return null;
-
-		Element table = doc.createElement("table");
-
-		table.setAttribute("name", name);
-		table.setAttribute("category",
-				"Switches//" + getCurrentCategory(switchCategories, switchCategoriesCount, countSwitches));
-		table.setAttribute("storageaddress", "0x" + Long.toHexString(adr));
-		table.setAttribute("endian", "big");
-		table.setAttribute("storagetype", "uint8");
-		table.setAttribute("sizey", "1");
-		table.setAttribute("type", "Switch");
-		// table.setAttribute("mask", Long.toHexString(mask));
-
-		Element enable = doc.createElement("state");
-		enable.setAttribute("name", "On");
-		enable.setAttribute("data", "1");
-
-		Element disable = doc.createElement("state");
-		disable.setAttribute("name", "0ff");
-		disable.setAttribute("data", "0");
-
-		table.appendChild(enable);
-		table.appendChild(disable);
-
-		countSwitches++;
-		return table;
-
-	}
-
-	private String constructExpression(float scalar, float offset) {
-		String scalarString = (scalar > 0.99 && scalar < 1.01) ? "" : (" * " + scalar);
-		String offsetString = offset == 0.0 ? "" : (" + " + offset);
-
-		return "x" + scalarString + offsetString;
-	}
-
-	private Node parseScalar(Document doc, byte[] data) {
-		String name = new String(data, 4, 0x32).trim();
-		String unit = new String(data, 52, 0xF).trim();
-
-		if (name.isEmpty())
-			return null;
-
-		long adr = RomAttributeParser.parseByteValue(data, Endian.LITTLE, 81, 0x4, false);
-		// float exponential = RomAttributeParser.byteToFloat(Arrays.copyOfRange(data,
-		// 69, 73), Endian.LITTLE, Endian.LITTLE);
-		float scalar = RomAttributeParser.byteToFloat(Arrays.copyOfRange(data, 73, 77), Endian.LITTLE, Endian.LITTLE);
-		float offset = RomAttributeParser.byteToFloat(Arrays.copyOfRange(data, 77, 81), Endian.LITTLE, Endian.LITTLE);
-		String expression = constructExpression(scalar, offset);
-
-		int type = (int) RomAttributeParser.parseByteValue(data, Endian.LITTLE, 2, 1, false);
-
-		String datatype = "";
-		switch (type) {
-		case 0x0:
-			datatype = "uint8";
-			break;
-		case 0xF:
-			datatype = "float";
-			break;
-		case 0x1:
-		case 0x2:
-		case 0x4:
-			datatype = "uint16";
-			break;
-		case 11:
-			datatype = "uint32";
-			break;
-		default:
-			System.out.println("Received unknown data scalar type " + type);
-			return null;
-		}
-		Element table = doc.createElement("table");
-
-		table.setAttribute("name", name);
-		table.setAttribute("category",
-				"Scalars//" + getCurrentCategory(constantCategories, constantCategoriesCount, countScalars));
-		table.setAttribute("storagetype", datatype);
-		table.setAttribute("storageaddress", "0x" + Long.toHexString(adr));
-		table.setAttribute("endian", "big");
-		table.setAttribute("sizey", "1");
-		table.setAttribute("type", "1D");
-
-		Element scaling = doc.createElement("scaling");
-		scaling.setAttribute("expression", expression);
-		scaling.setAttribute("units", unit);
-		scaling.setAttribute("format", "0.##");
-		table.appendChild(scaling);
-
-		countScalars++;
-		return table;
-	}
-
-	private Node parseDTC(Document doc, byte[] data) {
-		long adr = RomAttributeParser.parseByteValue(data, Endian.LITTLE, 0x36, 0x4, false);
-		String name = new String(data, 4, 0x32).trim();
-
-		if (name.isEmpty())
-			return null;
-
-		// For easy of life: Cut out the P-Code and put it in the front so its sorted
-		// correctly
-		Pattern pattern = Pattern.compile("(\\(\\w?.*\\))");
-		Matcher matcher = pattern.matcher(name);
-		if (matcher.find()) {
-			name = matcher.group(1) + " " + name.replace(matcher.group(1), "");
-			name = name.trim();
-		}
-
-		Element table = doc.createElement("table");
-
-		table.setAttribute("name", name);
-		table.setAttribute("category",
-				"DTC//" + getCurrentCategory(diagnosticCategories, diagnosticCategoriesCount, countDTCs));
-		table.setAttribute("storageaddress", "0x" + Long.toHexString(adr));
-		table.setAttribute("endian", "big");
-		table.setAttribute("storagetype", "uint8");
-		table.setAttribute("sizey", "1");
-		table.setAttribute("type", "Switch");
-
-		// How is the following encoded in the file? Is it?
-		Element state0 = doc.createElement("state");
-		state0.setAttribute("name", "Not reported / No MIL");
-		state0.setAttribute("data", "0");
-
-		Element state1 = doc.createElement("state");
-		state1.setAttribute("name", "Type A / No MIL");
-		state1.setAttribute("data", "1");
-
-		Element state2 = doc.createElement("state");
-		state2.setAttribute("name", "Type B / No MIL");
-		state2.setAttribute("data", "2");
-
-		Element state3 = doc.createElement("state");
-		state3.setAttribute("name", "Type C / No MIL");
-		state3.setAttribute("data", "3");
-
-		Element state4 = doc.createElement("state");
-		state4.setAttribute("name", "Not reported / MIL");
-		state4.setAttribute("data", "4");
-
-		Element state5 = doc.createElement("state");
-		state5.setAttribute("name", "Type A / MIL");
-		state5.setAttribute("data", "5");
-
-		Element state6 = doc.createElement("state");
-		state6.setAttribute("name", "Type B / MIL");
-		state6.setAttribute("data", "6");
-
-		Element state7 = doc.createElement("state");
-		state7.setAttribute("name", "Type C / MIL");
-		state7.setAttribute("data", "7");
-
-		table.appendChild(state0);
-		table.appendChild(state1);
-		table.appendChild(state2);
-		table.appendChild(state3);
-		table.appendChild(state4);
-		table.appendChild(state5);
-		table.appendChild(state6);
-		table.appendChild(state7);
-
-		countDTCs++;
-		return table;
-	}
-
-	private void fillAxisData(Document doc, Node parentTable, long size, int axisRef) {
-		String[] splitValues = { " " };
-		if (axisRef > 0) {
-			// If the TTF failed loading add empty cells
-			if (allAxis.size() == 0) {
-				splitValues = new String[(int) size];
-				Collections.nCopies((int) size, String.valueOf(" ")).toArray(splitValues);
-			} else {
-				splitValues = allAxis.get(axisRef - 1).split(",");
-			}
-		}
-
-		for (int i = 0; i < size; i++) {
-			Element data = doc.createElement("data");
-			data.setTextContent(splitValues[i]);
-			parentTable.appendChild(data);
-		}
-	}
-
-	private Node parse3DTable(Document doc, byte[] data, int type) {
-		String name = new String(data, 0x40, 0x3C);
-		name = name.trim();
-
-		if (name.isEmpty())
-			return null;
-
-		String nameAxis1 = new String(data, 0x7C, 0x28);
-		nameAxis1 = nameAxis1.trim();
-		String nameAxis2 = new String(data, 0xA4, 0x12);
-		nameAxis2 = nameAxis2.trim();
-
-		String datatype = "";
-
-		// Whats uint32_t?
-		switch (type) {
-		case TYPE_3D_TABLE_BYTE_SIGNED:
-			datatype = "int8";
-			break;
-		case TYPE_3D_TABLE_FLOAT:
-			datatype = "float";
-			break;
-		case TYPE_3D_TABLE_BYTE_UNSIGNED:
-			datatype = "uint8";
-			break;
-		case TYPE_3D_TABLE_SHORT_SIGNED:
-			datatype = "int16";
-			break;
-		default:
-			datatype = "uint16";
-		}
-		
-		long adr = RomAttributeParser.parseByteValue(data, Endian.LITTLE, 6, 0x4, false);
-		long sizeX = RomAttributeParser.parseByteValue(data, Endian.LITTLE, 10, 0x1, false);
-		long sizeY = RomAttributeParser.parseByteValue(data, Endian.LITTLE, 12, 0x1, false);
-
-		// float exponential =
-		// RomAttributeParser.byteToFloat(Arrays.copyOfRange(data,14, 18),
-		// Endian.LITTLE, Endian.LITTLE);
-		float scalar = RomAttributeParser.byteToFloat(Arrays.copyOfRange(data, 18, 22), Endian.LITTLE, Endian.LITTLE);
-		float offset = RomAttributeParser.byteToFloat(Arrays.copyOfRange(data, 22, 26), Endian.LITTLE, Endian.LITTLE);
-		String expression = constructExpression(scalar, offset);
-
-		boolean swapXY = RomAttributeParser.parseByteValue(data, Endian.LITTLE, 62, 0x1, false) > 0;
-		int axisRefX = (int) RomAttributeParser.parseByteValue(data, Endian.LITTLE, 0xB8, 0x2, false);
-		int axisRefY = (int) RomAttributeParser.parseByteValue(data, Endian.LITTLE, 0xBA, 0x2, false);
-		int skipCells = (int) RomAttributeParser.parseByteValue(data, Endian.LITTLE, 0xC8, 0x2, false);
-		skipCells = skipCells / (datatype.contains("int8") ? 1 : 2); // I assume the offset is in bytes?
-		
-		Element table = doc.createElement("table");
-
-		table.setAttribute("name", name);
-		table.setAttribute("storagetype", datatype);
-		table.setAttribute("storageaddress", "0x" + Long.toHexString(adr));
-		table.setAttribute("endian", "big");
-		table.setAttribute("swapxy", swapXY ? "true" : "false");
-		
-		boolean is2DTable = sizeY == 1 || sizeX == 1;
-		long table2DSize = sizeY > sizeX ? sizeY : sizeX;
-		
-		if(is2DTable)
-		{
-			table.setAttribute("sizey", Long.toString(table2DSize));
-			table.setAttribute("type", "2D");
-		}
-		else
-		{
-			table.setAttribute("sizey", Long.toString(sizeY));
-			table.setAttribute("sizex", Long.toString(sizeX));	
-			table.setAttribute("type", "3D");
-		}
-
-		if (skipCells > 0)
-			table.setAttribute("skipCells", Integer.toString(skipCells));
-
-		Element scaling = doc.createElement("scaling");
-		scaling.setAttribute("expression", expression);
-		scaling.setAttribute("units", is2DTable ? (sizeX == 1 ? nameAxis1 : nameAxis2) : "");
-		scaling.setAttribute("format", "0.##");
-		table.appendChild(scaling);
-		
-		if(!is2DTable)
-		{
-			Element tableX = doc.createElement("table");
-			tableX.setAttribute("name", nameAxis1);
-			tableX.setAttribute("sizex", Long.toString(sizeX));
-			tableX.setAttribute("type", "Static X Axis");
-			fillAxisData(doc, tableX, sizeX, axisRefX);
-			table.appendChild(tableX);
-		}
-		
-		// If its a 2D table pick the larger size, otherwise use the normal X
-		long YSizeToLoad =  is2DTable ? table2DSize : sizeY;
-		
-		Element tableY = doc.createElement("table");
-		tableY.setAttribute("name", nameAxis2);
-		tableY.setAttribute("sizey", Long.toString(YSizeToLoad));
-		tableY.setAttribute("type", "Static Y Axis");
-		fillAxisData(doc, tableY, YSizeToLoad, axisRefY);
-		table.appendChild(tableY);
-
-		createdTables.add(table);
-		return table;
-	}
-
-	private void createTables(byte[] data, Document doc, Node romNode) throws IOException {
-		boolean dataToRead = true;
-		int currentAdr = START_OFFSET;
-
-		while (dataToRead) {
-			Node newTable = null;
-			int type = data[currentAdr];
-			switch (type) {
-			case TYPE_SWITCH:
-				newTable = parseSwitch(doc, Arrays.copyOfRange(data, currentAdr, currentAdr + 0x230));
-				currentAdr += 0x230;
-				break;
-			case TYPE_SCALAR:
-				newTable = parseScalar(doc, Arrays.copyOfRange(data, currentAdr, currentAdr + 0x279));
-				currentAdr += 0x279;
-				break;
-			case TYPE_3D_TABLE:
-				newTable = parse3DTable(doc, Arrays.copyOfRange(data, currentAdr, currentAdr + 0x2BC), type);
-				currentAdr += 0x2BC;
-				break;
-			case TYPE_3D_TABLE_BYTE_SIGNED:
-				newTable = parse3DTable(doc, Arrays.copyOfRange(data, currentAdr, currentAdr + 0x2BC), type);
-				currentAdr += 0x2BC;
-				break;
-			case TYPE_3D_TABLE_SHORT_SIGNED:
-				newTable = parse3DTable(doc, Arrays.copyOfRange(data, currentAdr, currentAdr + 0x2BC), type);
-				currentAdr += 0x2BC;
-				break;
-			case TYPE_3D_TABLE_FLOAT:
-				newTable = parse3DTable(doc, Arrays.copyOfRange(data, currentAdr, currentAdr + 0x2BC), type);
-				currentAdr += 0x2BC;
-				break;
-			case TYPE_3D_TABLE_BYTE_UNSIGNED:
-				newTable = parse3DTable(doc, Arrays.copyOfRange(data, currentAdr, currentAdr + 0x2BC), type);
-				currentAdr += 0x2BC;
-				break;
-			case TYPE_DTC:
-				newTable = parseDTC(doc, Arrays.copyOfRange(data, currentAdr, currentAdr + 0x234));
-				currentAdr += 0x234;
-				break;
-			default:
-				dataToRead = false;
-			}
-
-			if (newTable != null) {
-				romNode.appendChild(newTable);
-			}
-		}
-		lastTableAddress = currentAdr;
-	}
-
-	private void parsePackedStrings(byte[] data, int start, LinkedList<String> output) {
-		int currentOffset = start;
-		while (true) {
-			String newCategory = new String(data, currentOffset, 0x28).trim();
-			currentOffset += 0x28;
-
-			if (!newCategory.isEmpty()) {
-				output.add(newCategory);
-			} else {
-				break;
-			}
-		}
-	}
-
-	private void parseCategories(byte[] data) {
-		parsePackedStrings(data, SWITCHES_CATEGORY_START_OFFSET, switchCategories);
-		parsePackedStrings(data, CONSTANT_CATEGORY_START_OFFSET, constantCategories);
-		parsePackedStrings(data, TABLE_CATEGORY_START_OFFSET, tableCategories);
-		parsePackedStrings(data, DIAGNOSTICS_CATEGORY_START_OFFSET, diagnosticCategories);
-
-		for (int i = 0; i < switchCategories.size(); i++) {
-			switchCategoriesCount.add((int) RomAttributeParser.parseByteValue(data, Endian.LITTLE,
-					START_CATEGORY_COUNT + i * 2, 0x2, false));
-			if (i > 0) {
-				switchCategoriesCount.set(i, switchCategoriesCount.get(i) + switchCategoriesCount.get(i - 1));
-			}
-		}
-
-		for (int i = 0; i < constantCategories.size(); i++) {
-			constantCategoriesCount.add((int) RomAttributeParser.parseByteValue(data, Endian.LITTLE,
-					START_CATEGORY_COUNT + 0x32 + i * 2, 0x2, false));
-			if (i > 0) {
-				constantCategoriesCount.set(i, constantCategoriesCount.get(i) + constantCategoriesCount.get(i - 1));
-			}
-		}
-
-		for (int i = 0; i < diagnosticCategories.size(); i++) {
-			diagnosticCategoriesCount.add((int) RomAttributeParser.parseByteValue(data, Endian.LITTLE,
-					START_CATEGORY_COUNT + 0x32 * 2 + i * 2, 0x2, false));
-			if (i > 0) {
-				diagnosticCategoriesCount.set(i,
-						diagnosticCategoriesCount.get(i) + diagnosticCategoriesCount.get(i - 1));
-			}
-		}
-	}
-
-	private void updateTableCategories(byte[] data) {
-		// Find the last empty block of 32 times 0x20 from the end of the file
-		int currentOffset = data.length - 1;
-		while (true) {
-			boolean allEmpty = true;
-			for (int i = 0; i < 32; i++) {
-				if (data[currentOffset - i] != 0x20) {
-					allEmpty = false;
-					break;
-				}
-			}
-
-			if (allEmpty)
-				break;
-			else
-				currentOffset -= 32;
-		}
-
-		// Go forward until we find the start of the mapping table
-		while (data[currentOffset] == 0x20) {
-			currentOffset++;
-		}
-
-		int tableCount = 0;
-		for (Element n : createdTables) {
-			String cat = tableCategories.get(data[currentOffset + tableCount * 2] - 1);
-			n.setAttribute("category", "Tables//" + cat);
-			tableCount++;
-		}
-
-	}
-
-	private void loadAxisData(File f, byte[] data) {
-		String ttfName = new String(data, START_OFFSET_TTFNAME, 0x14).trim() + ".tff";
-		File ttfFile = new File(f.getParent(), ttfName);
-
-		LOGGER.info("Trying to load TTF file " + ttfFile.getAbsolutePath());
-
-		byte[] fileData = new byte[(int) ttfFile.length()];
-		DataInputStream dis = null;
-
-		try {
-			dis = new DataInputStream(new FileInputStream(ttfFile));
-			dis.readFully(fileData);
-			dis.close();
-
-			// Length is 0x200
-			for (int i = 0; i < fileData.length; i += 0x200) {
-				allAxis.add(new String(fileData, i, 0x200).trim());
-			}
-
-		} catch (IOException e) {
-			LOGGER.warn("Failed to load TTF file!");
-		}
-	}
-
-	private Document parseVDFFile(File f, byte[] data, Document doc) throws IOException {
-		romNode = createStartDocument(data, doc);
-		loadAxisData(f, data);
-		parseCategories(data);
-		createTables(data, doc, romNode);
-		updateTableCategories(data);
-
-		return doc;
-	}
+    private static final Logger LOGGER = Logger.getLogger(VDFConversionLayer.class);
+
+    private static final int TYPE_SWITCH = 0x1;
+    private static final int TYPE_SCALAR = 0x2;
+    private static final int TYPE_TABLE_UINT8 = 0x3;
+    private static final int TYPE_TABLE_UINT16 = 0x4;
+    private static final int TYPE_TABLE_INT8 = 0x6;
+    private static final int TYPE_TABLE_INT16 = 0x7;
+    private static final int TYPE_DTC = 0x9;
+    private static final int TYPE_TABLE_UINT32 = 0xC;
+    private static final int TYPE_TABLE_FLOAT = 0xE;
+
+    private static final int SIZE_SWITCH = 0x230;
+    private static final int SIZE_SCALAR = 0x279;
+    private static final int SIZE_TABLE = 0x2BC;
+    private static final int SIZE_DTC = 0x234;
+
+    private static final int HEADER_SIZE = 0x25E0;
+    private static final int OFFSET_TABLE_COUNT = 0x4;
+    private static final int OFFSET_DTC_MODE = 0x1C;
+    private static final int OFFSET_NAME = 0x8;
+    private static final int OFFSET_TTF_NAME = 0x20E;
+    private static final int OFFSET_SWITCH_CATEGORIES = 0x222;
+    private static final int OFFSET_CONSTANT_CATEGORIES = 0x60A;
+    private static final int OFFSET_TABLE_CATEGORIES = 0x9F2;
+    private static final int OFFSET_DIAGNOSTIC_CATEGORIES = 0xDDA;
+    private static final int OFFSET_CATEGORY_COUNTS = 0x11C2;
+    private static final int MAX_CATEGORIES = 25;
+    private static final int CATEGORY_NAME_LENGTH = 0x28;
+    private static final int TRAILER_SIZE_PER_TABLE = 2 + 0x32;
+    private static final int TTF_ENTRY_SIZE = 0x200;
+
+    private static final int DTC_MODE_ENABLE_AND_TYPE = 1;
+    private static final int DTC_MODE_SINGLE_BYTE = 2;
+    private static final int DTC_MODE_FOUR_ARRAYS = 3;
+    private static final int DTC_MODE_SPLIT_ARRAYS = 4;
+    private static final int DTC_MODE_BYTE_5 = 5;
+    private static final int DTC_MODE_BYTE_6 = 6;
+
+    private static final Pattern DTC_CODE = Pattern.compile("(\\(\\w?.*\\))");
+
+    // Per conversion state
+    private byte[] data;
+    private Document doc;
+    private Element romNode;
+    private List<String> axisLabels = new ArrayList<String>();
+    private Categories switchCategories;
+    private Categories constantCategories;
+    private Categories diagnosticCategories;
+    private List<String> tableCategories;
+    private int tableMapOffset;
+    private int dtcMode;
+
+    // Categories whose items are stored consecutively, the count of items is in the header
+    private static class Categories {
+        final List<String> names;
+        final List<Integer> ends = new ArrayList<Integer>();
+
+        Categories(List<String> names, byte[] data, int countOffset) {
+            this.names = names;
+            int end = 0;
+            for (int i = 0; i < names.size(); i++) {
+                end += u16(data, countOffset + i * 2);
+                ends.add(end);
+            }
+        }
+
+        String get(int index) {
+            for (int i = 0; i < ends.size(); i++) {
+                if (index < ends.get(i)) {
+                    return names.get(i);
+                }
+            }
+            return "";
+        }
+    }
+
+    @Override
+    public String getDefinitionPickerInfo() {
+        return "";
+    }
+
+    @Override
+    public String getRegexFileNameFilter() {
+        return "(?i)^.*\\.(vdf|jdf)$";
+    }
+
+    @Override
+    public Document convertToDocumentTree(File f) throws Exception {
+        byte[] fileData = new byte[(int) f.length()];
+        DataInputStream dis = new DataInputStream(new FileInputStream(f));
+        try {
+            dis.readFully(fileData);
+        } finally {
+            dis.close();
+        }
+
+        doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().newDocument();
+        data = fileData;
+        parse(f);
+        return doc;
+    }
+
+    private void parse(File f) throws IOException {
+        if (data.length < HEADER_SIZE) {
+            throw new IOException(f.getName() + " is too short for a VDF/JDF definition");
+        }
+
+        int tableCount = u16(data, OFFSET_TABLE_COUNT);
+        int recordsEnd = data.length - tableCount * TRAILER_SIZE_PER_TABLE;
+        if (recordsEnd < HEADER_SIZE) {
+            throw new IOException(f.getName() + " declares " + tableCount + " tables, more than the file holds");
+        }
+        tableMapOffset = recordsEnd;
+        dtcMode = dtcMode(data, f.getName());
+        if (dtcMode < DTC_MODE_ENABLE_AND_TYPE || dtcMode > DTC_MODE_BYTE_6) {
+            LOGGER.warn("Unknown DTC layout " + dtcMode + " in " + f.getName() + ", using layout 1");
+        }
+
+        createStartDocument();
+        loadAxisLabels(f);
+        switchCategories = new Categories(readNames(OFFSET_SWITCH_CATEGORIES), data, OFFSET_CATEGORY_COUNTS);
+        constantCategories = new Categories(readNames(OFFSET_CONSTANT_CATEGORIES), data,
+                OFFSET_CATEGORY_COUNTS + MAX_CATEGORIES * 2);
+        diagnosticCategories = new Categories(readNames(OFFSET_DIAGNOSTIC_CATEGORIES), data,
+                OFFSET_CATEGORY_COUNTS + MAX_CATEGORIES * 4);
+        tableCategories = readNames(OFFSET_TABLE_CATEGORIES);
+
+        // Every record counts for the category assignment, also the ones which are skipped
+        int switchIndex = 0;
+        int scalarIndex = 0;
+        int tableIndex = 0;
+        int dtcIndex = 0;
+        int pos = HEADER_SIZE;
+
+        while (pos < recordsEnd) {
+            int type = data[pos] & 0xFF;
+            int size = recordSize(type);
+
+            if (size < 0 || pos + size > recordsEnd) {
+                LOGGER.warn(String.format("Unknown VDF record type 0x%X at 0x%X, the remaining records are skipped",
+                        type, pos));
+                break;
+            }
+
+            int r = pos;
+            switch (type) {
+            case TYPE_SWITCH:
+                parseSwitch(r, switchCategories.get(switchIndex++));
+                break;
+            case TYPE_SCALAR:
+                parseScalar(r, constantCategories.get(scalarIndex++));
+                break;
+            case TYPE_DTC:
+                parseDTC(r, diagnosticCategories.get(dtcIndex++));
+                break;
+            default:
+                parseTable(r, type, getTableCategory(tableIndex++));
+            }
+            pos += size;
+        }
+
+        if (tableIndex != tableCount) {
+            LOGGER.warn("VDF definition declares " + tableCount + " tables but contains " + tableIndex);
+        }
+    }
+
+    private static int recordSize(int type) {
+        switch (type) {
+        case TYPE_SWITCH:
+            return SIZE_SWITCH;
+        case TYPE_SCALAR:
+            return SIZE_SCALAR;
+        case TYPE_DTC:
+            return SIZE_DTC;
+        case TYPE_TABLE_UINT8:
+        case TYPE_TABLE_UINT16:
+        case TYPE_TABLE_INT8:
+        case TYPE_TABLE_INT16:
+        case TYPE_TABLE_UINT32:
+        case TYPE_TABLE_FLOAT:
+            return SIZE_TABLE;
+        default:
+            return -1;
+        }
+    }
+
+    private void createStartDocument() {
+        Element roms = doc.createElement("roms");
+        romNode = doc.createElement("rom");
+        Element romID = doc.createElement("romid");
+
+        Element idAddress = doc.createElement("internalidaddress");
+        idAddress.setTextContent("-1");
+        Element idString = doc.createElement("internalidstring");
+        idString.setTextContent("force");
+
+        // The addresses in the definition are offsets in the binary
+        Element offset = doc.createElement("offset");
+        offset.setTextContent("0x0");
+
+        Element xmlID = doc.createElement("xmlid");
+        xmlID.setTextContent(text(OFFSET_NAME, 0xF));
+
+        romID.appendChild(idAddress);
+        romID.appendChild(idString);
+        romID.appendChild(offset);
+        romID.appendChild(xmlID);
+
+        romNode.appendChild(romID);
+        roms.appendChild(romNode);
+        doc.appendChild(roms);
+    }
+
+    private List<String> readNames(int start) {
+        List<String> names = new ArrayList<String>();
+        for (int i = 0; i < MAX_CATEGORIES; i++) {
+            String name = text(start + i * CATEGORY_NAME_LENGTH, CATEGORY_NAME_LENGTH);
+            if (name.isEmpty()) {
+                break;
+            }
+            names.add(name);
+        }
+        return names;
+    }
+
+    private String getTableCategory(int tableIndex) {
+        int index = u16(data, tableMapOffset + tableIndex * 2) - 1;
+        String category = index >= 0 && index < tableCategories.size() ? tableCategories.get(index) : "";
+        return "Tables//" + category;
+    }
+
+    private void loadAxisLabels(File f) {
+        String ttfName = text(OFFSET_TTF_NAME, 0x14);
+        if (ttfName.isEmpty()) {
+            return;
+        }
+
+        File ttfFile = findFile(f.getAbsoluteFile().getParentFile(), ttfName + ".tff");
+        if (ttfFile == null) {
+            LOGGER.warn("Axis label file " + ttfName + ".tff not found next to " + f.getName()
+                    + ", the axes are left empty");
+            return;
+        }
+
+        LOGGER.info("Loading axis label file " + ttfFile.getAbsolutePath());
+        byte[] ttfData = new byte[(int) ttfFile.length()];
+        try {
+            DataInputStream dis = new DataInputStream(new FileInputStream(ttfFile));
+            try {
+                dis.readFully(ttfData);
+            } finally {
+                dis.close();
+            }
+        } catch (IOException e) {
+            LOGGER.warn("Failed to load axis label file " + ttfFile.getAbsolutePath(), e);
+            return;
+        }
+
+        for (int i = 0; i + TTF_ENTRY_SIZE <= ttfData.length; i += TTF_ENTRY_SIZE) {
+            axisLabels.add(new String(ttfData, i, TTF_ENTRY_SIZE).trim());
+        }
+    }
+
+    // The files come from Windows, so the case of the name might not match
+    private static File findFile(File dir, String name) {
+        if (dir == null) {
+            return null;
+        }
+        File exact = new File(dir, name);
+        if (exact.isFile()) {
+            return exact;
+        }
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File candidate : files) {
+                if (candidate.isFile() && candidate.getName().equalsIgnoreCase(name)) {
+                    return candidate;
+                }
+            }
+        }
+        return null;
+    }
+
+    private void parseSwitch(int r, String category) {
+        String name = text(r + 4, 0x32);
+        if (name.isEmpty()) {
+            return;
+        }
+
+        long address = u32(data, r + 0x36);
+        int mask = data[r + 0x3A] & 0xFF;
+        romNode.appendChild(createBitSwitch(name, "Switches//" + category, address, mask));
+    }
+
+    // A switch is a bit (or the whole byte for a mask of 0xFF) which is set when the switch is on
+    private Element createBitSwitch(String name, String category, long address, int mask) {
+        if (mask == 0) {
+            mask = 0xFF;
+        }
+
+        Element table = createSingleByte(name, category, address);
+        if (mask != 0xFF) {
+            table.setAttribute("mask", Integer.toHexString(mask).toUpperCase());
+        }
+        table.appendChild(createState("On", mask >> Integer.numberOfTrailingZeros(mask)));
+        table.appendChild(createState("Off", 0));
+        return table;
+    }
+
+    private Element createSingleByte(String name, String category, long address) {
+        Element table = doc.createElement("table");
+        table.setAttribute("name", name);
+        table.setAttribute("category", category);
+        table.setAttribute("storageaddress", "0x" + Long.toHexString(address));
+        table.setAttribute("endian", "big");
+        table.setAttribute("storagetype", "uint8");
+        table.setAttribute("sizey", "1");
+        table.setAttribute("type", "Switch");
+        return table;
+    }
+
+    private Element createState(String name, int value) {
+        Element state = doc.createElement("state");
+        state.setAttribute("name", name);
+        state.setAttribute("data", Integer.toString(value));
+        return state;
+    }
+
+    private static String scalarStorageType(int type) {
+        switch (type) {
+        case 0x0:
+            return "uint8";
+        case 0x1:
+        case 0x2:
+            return "uint16";
+        case 0x3:
+            return "int8";
+        case 0x4:
+            return "int16";
+        case 0x5:
+        case 0xD:
+            return "int32";
+        case 0xB:
+            return "uint32";
+        case 0xF:
+            return "float";
+        default:
+            return null;
+        }
+    }
+
+    private void parseScalar(int r, String category) {
+        String name = text(r + 4, 0x30);
+        if (name.isEmpty()) {
+            return;
+        }
+
+        int type = data[r + 2] & 0xFF;
+        String storageType = scalarStorageType(type);
+        if (storageType == null) {
+            LOGGER.warn(String.format("Skipping constant %s with unknown data type 0x%X", name, type));
+            return;
+        }
+
+        String unit = text(r + 0x34, 0xF);
+        float scalar = f32(data, r + 0x49);
+        float offset = f32(data, r + 0x4D);
+        long address = u32(data, r + 0x51);
+
+        Element table = doc.createElement("table");
+        table.setAttribute("name", name);
+        table.setAttribute("category", "Scalars//" + category);
+        table.setAttribute("storagetype", storageType);
+        table.setAttribute("storageaddress", "0x" + Long.toHexString(address));
+        table.setAttribute("endian", "big");
+        table.setAttribute("sizey", "1");
+        table.setAttribute("type", "1D");
+        table.appendChild(createScaling(unit, scalar, offset));
+        romNode.appendChild(table);
+    }
+
+    /*
+     * How the diagnostics are stored depends on the PCM. The header names the layout, older
+     * definitions leave it 0 and the JET tuner picks it by the definition name. A and B are the
+     * two addresses of the record, the mask selects the bit of the DTC where DTCs share a byte.
+     *   1: enabled = bit at A, type = byte at B
+     *   2: byte at B, type X means disabled
+     *   3: enabled = bit at A, type = bits at B, A + 2(B-A) and A + 3(B-A)
+     *   4: enabled = bit at A + (A-B)/2, type = bits at A, B and B + (A-B)/2
+     *   5, 6: byte at A = B, bit 2 enabled, bits 0-1 type
+     */
+    private static int dtcMode(byte[] data, String fileName) {
+        int mode = u16(data, OFFSET_DTC_MODE);
+        if (mode != 0) {
+            return mode;
+        }
+        String name = (fileName + " " + new String(data, OFFSET_NAME, 0xF)).toUpperCase();
+        if (name.contains("JET_07") || name.contains("OBD2_07")) {
+            return DTC_MODE_SINGLE_BYTE;
+        }
+        if (name.contains("JET_08") || name.contains("OBD2_08")) {
+            return DTC_MODE_FOUR_ARRAYS;
+        }
+        if (name.contains("JET_29") || name.contains("OBD2_29")) {
+            return DTC_MODE_SPLIT_ARRAYS;
+        }
+        return DTC_MODE_ENABLE_AND_TYPE;
+    }
+
+    private static final String TYPE_A = "MIL on 1st Error (Type A)";
+    private static final String TYPE_B = "MIL on 2nd Error (Type B)";
+    private static final String TYPE_C = "No MIL (Type C)";
+    private static final String TYPE_X = "No Error Reporting (Type X)";
+
+    private void parseDTC(int r, String category) {
+        String name = text(r + 4, 0x32);
+        if (name.isEmpty()) {
+            return;
+        }
+
+        // Put the P-Code in front so the DTCs are sorted by it
+        Matcher matcher = DTC_CODE.matcher(name);
+        if (matcher.find()) {
+            name = (matcher.group(1) + " " + name.replace(matcher.group(1), "")).trim();
+        }
+        category = "DTC//" + category;
+
+        long a = u32(data, r + 0x36);
+        int mask = data[r + 0x3A] & 0xFF;
+        long b = u32(data, r + 0x3C);
+        long half = (a - b) / 2;
+
+        switch (dtcMode) {
+        case DTC_MODE_SINGLE_BYTE:
+            romNode.appendChild(createStates(name, category, b, 0xFF,
+                    TYPE_A, TYPE_B, "SVS on Error (Type C)", "No MIL (Type D)", TYPE_X));
+            break;
+        case DTC_MODE_FOUR_ARRAYS:
+            // (MIL, 2nd) = 10 Type A, 11 Type B, 01 Type C (SVS), 00 Type D (no MIL)
+            romNode.appendChild(createBitSwitch(name + " - Enabled", category, a, mask));
+            romNode.appendChild(createBitSwitch(name + " - MIL", category, b, mask));
+            romNode.appendChild(createBitSwitch(name + " - 2nd Error / SVS", category, a + 2 * (b - a), mask));
+            romNode.appendChild(createBitSwitch(name + " - No Reporting", category, a + 3 * (b - a), mask));
+            break;
+        case DTC_MODE_SPLIT_ARRAYS:
+            // No Reporting set: Type X, otherwise MIL set: Type A or B (2nd Error), MIL clear: Type C
+            romNode.appendChild(createBitSwitch(name + " - Enabled", category, a + half, mask));
+            romNode.appendChild(createBitSwitch(name + " - No Reporting", category, a, mask));
+            romNode.appendChild(createBitSwitch(name + " - MIL", category, b, mask));
+            romNode.appendChild(createBitSwitch(name + " - MIL on 2nd Error", category, b + half, mask));
+            break;
+        case DTC_MODE_BYTE_5:
+        case DTC_MODE_BYTE_6:
+            romNode.appendChild(createStates(name, category, b, 0x03, TYPE_X, TYPE_A, TYPE_B, TYPE_C));
+            romNode.appendChild(createBitSwitch(name + " - Enabled", category, b, 0x04));
+            break;
+        default:
+            romNode.appendChild(createStates(name, category, b, 0xFF, TYPE_A, TYPE_B, TYPE_C, TYPE_X));
+            romNode.appendChild(createBitSwitch(name + " - Enabled", category, a, mask));
+        }
+    }
+
+    // A switch whose value selects one of the states, in order starting at 0
+    private Element createStates(String name, String category, long address, int mask, String... states) {
+        Element table = createSingleByte(name, category, address);
+        if (mask != 0xFF) {
+            table.setAttribute("mask", Integer.toHexString(mask).toUpperCase());
+        }
+        for (int i = 0; i < states.length; i++) {
+            table.appendChild(createState(states[i], i));
+        }
+        return table;
+    }
+
+    private static String tableStorageType(int type) {
+        switch (type) {
+        case TYPE_TABLE_UINT8:
+            return "uint8";
+        case TYPE_TABLE_INT8:
+            return "int8";
+        case TYPE_TABLE_UINT16:
+            return "uint16";
+        case TYPE_TABLE_INT16:
+            return "int16";
+        case TYPE_TABLE_UINT32:
+            return "uint32";
+        default:
+            return "float";
+        }
+    }
+
+    private static int elementSize(String storageType) {
+        if (storageType.endsWith("8")) {
+            return 1;
+        }
+        return storageType.endsWith("16") ? 2 : 4;
+    }
+
+    private void parseTable(int r, int type, String category) {
+        String name = text(r + 0x40, 0x3C);
+        if (name.isEmpty()) {
+            return;
+        }
+
+        String nameAxis1 = text(r + 0x7C, 0x28);
+        String nameAxis2 = text(r + 0xA4, 0x12);
+        String storageType = tableStorageType(type);
+
+        long address = u32(data, r + 6);
+        int sizeX = u16(data, r + 0xA);
+        int sizeY = u16(data, r + 0xC);
+        float scalar = f32(data, r + 0x12);
+        float offset = f32(data, r + 0x16);
+        boolean swapXY = data[r + 0x3E] != 0;
+        int axisRefX = u16(data, r + 0xB8);
+        int axisRefY = u16(data, r + 0xBA);
+        // The gap between the rows is stored in bytes
+        int skipCells = u16(data, r + 0xC8) / elementSize(storageType);
+
+        Element table = doc.createElement("table");
+        table.setAttribute("name", name);
+        table.setAttribute("category", category);
+        table.setAttribute("storagetype", storageType);
+        table.setAttribute("storageaddress", "0x" + Long.toHexString(address));
+        table.setAttribute("endian", "big");
+        table.setAttribute("swapxy", swapXY ? "true" : "false");
+
+        boolean is2DTable = sizeY == 1 || sizeX == 1;
+        int size2D = Math.max(sizeX, sizeY);
+
+        if (is2DTable) {
+            table.setAttribute("sizey", Integer.toString(size2D));
+            table.setAttribute("type", "2D");
+        } else {
+            table.setAttribute("sizey", Integer.toString(sizeY));
+            table.setAttribute("sizex", Integer.toString(sizeX));
+            table.setAttribute("type", "3D");
+            if (skipCells > 0) {
+                table.setAttribute("skipCells", Integer.toString(skipCells));
+            }
+        }
+
+        table.appendChild(createScaling(is2DTable ? (sizeX == 1 ? nameAxis1 : nameAxis2) : "", scalar, offset));
+
+        if (!is2DTable) {
+            Element tableX = doc.createElement("table");
+            tableX.setAttribute("name", nameAxis1);
+            tableX.setAttribute("sizex", Integer.toString(sizeX));
+            tableX.setAttribute("type", "Static X Axis");
+            fillAxisData(tableX, sizeX, axisRefX);
+            table.appendChild(tableX);
+        }
+
+        int sizeAxisY = is2DTable ? size2D : sizeY;
+        Element tableY = doc.createElement("table");
+        tableY.setAttribute("name", nameAxis2);
+        tableY.setAttribute("sizey", Integer.toString(sizeAxisY));
+        tableY.setAttribute("type", "Static Y Axis");
+        fillAxisData(tableY, sizeAxisY, axisRefY);
+        table.appendChild(tableY);
+
+        romNode.appendChild(table);
+    }
+
+    // The axis labels are a comma separated list in the .tff file, referenced starting at 1
+    private void fillAxisData(Element axis, int size, int axisRef) {
+        String[] labels = new String[0];
+        if (axisRef > 0 && axisRef <= axisLabels.size()) {
+            labels = axisLabels.get(axisRef - 1).split(",");
+        }
+
+        for (int i = 0; i < size; i++) {
+            Element value = doc.createElement("data");
+            value.setTextContent(i < labels.length ? labels[i].trim() : " ");
+            axis.appendChild(value);
+        }
+    }
+
+    private Element createScaling(String units, float scalar, float offset) {
+        Element scaling = doc.createElement("scaling");
+        scaling.setAttribute("expression", constructExpression(scalar, offset));
+        scaling.setAttribute("units", units);
+        scaling.setAttribute("format", "0.##");
+        return scaling;
+    }
+
+    private static String constructExpression(float scalar, float offset) {
+        String scalarString = (scalar > 0.99 && scalar < 1.01) ? "" : (" * " + scalar);
+        String offsetString = offset == 0.0 ? "" : (" + " + offset);
+        return "x" + scalarString + offsetString;
+    }
+
+    private String text(int offset, int length) {
+        return new String(data, offset, length).trim();
+    }
+
+    private static int u16(byte[] data, int offset) {
+        return ByteBuffer.wrap(data, offset, 2).order(ByteOrder.LITTLE_ENDIAN).getShort() & 0xFFFF;
+    }
+
+    private static long u32(byte[] data, int offset) {
+        return ByteBuffer.wrap(data, offset, 4).order(ByteOrder.LITTLE_ENDIAN).getInt() & 0xFFFFFFFFL;
+    }
+
+    private static float f32(byte[] data, int offset) {
+        return ByteBuffer.wrap(data, offset, 4).order(ByteOrder.LITTLE_ENDIAN).getFloat();
+    }
 }
