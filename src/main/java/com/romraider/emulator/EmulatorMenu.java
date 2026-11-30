@@ -23,14 +23,17 @@ import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 import java.util.ResourceBundle;
 
+import javax.swing.ButtonGroup;
 import javax.swing.JCheckBoxMenuItem;
 import javax.swing.JMenu;
 import javax.swing.JMenuItem;
+import javax.swing.JRadioButtonMenuItem;
 import javax.swing.SwingUtilities;
 import javax.swing.event.MenuEvent;
 import javax.swing.event.MenuListener;
 
 import com.romraider.editor.ecu.ECUEditorManager;
+import com.romraider.emulator.EmulatorController.TraceMode;
 import com.romraider.util.ResourceUtil;
 
 // The editor's Emulator menu
@@ -40,34 +43,45 @@ public final class EmulatorMenu extends JMenu implements ActionListener, MenuLis
 
     private final JMenuItem connect = new JMenuItem(rb.getString("CONNECT"));
     private final JMenuItem disconnect = new JMenuItem(rb.getString("DISCONNECT"));
-    private final JMenuItem upload = new JMenuItem(rb.getString("UPLOAD"));
-    private final JMenuItem openContents = new JMenuItem(rb.getString("OPENCONTENTS"));
     private final JCheckBoxMenuItem live = new JCheckBoxMenuItem(rb.getString("LIVE"));
-    private final JCheckBoxMenuItem trace = new JCheckBoxMenuItem(rb.getString("TRACE"));
-    private final JCheckBoxMenuItem accumulate = new JCheckBoxMenuItem(rb.getString("ACCUMULATE"));
+    private final JMenuItem upload = new JMenuItem(rb.getString("UPLOAD"));
+    private final JMenuItem fetch = new JMenuItem(rb.getString("FETCH"));
+    private final JMenuItem compare = new JMenuItem(rb.getString("COMPARE"));
+    private final JMenu trace = new JMenu(rb.getString("TRACE"));
+    private final JRadioButtonMenuItem traceOff = new JRadioButtonMenuItem(rb.getString("TRACEOFF"));
+    private final JRadioButtonMenuItem traceCurrent = new JRadioButtonMenuItem(rb.getString("TRACECURRENT"));
+    private final JRadioButtonMenuItem traceAccumulate = new JRadioButtonMenuItem(rb.getString("TRACEACCUMULATE"));
     private final JMenuItem clearHits = new JMenuItem(rb.getString("CLEARHITS"));
 
     public EmulatorMenu() {
         super(rb.getString("EMULATOR"));
         setMnemonic('M');
-        addItem(connect, 'C');
-        addItem(disconnect, 'D');
+        addItem(this, connect, 'C');
+        addItem(this, disconnect, 'D');
         addSeparator();
-        addItem(upload, 'U');
-        addItem(openContents, 'O');
+        addItem(this, live, 'L');
+        addItem(this, upload, 'U');
+        addItem(this, fetch, 'E');
+        addItem(this, compare, 'W');
         addSeparator();
-        addItem(live, 'L');
-        addItem(trace, 'T');
-        addItem(accumulate, 'A');
-        addItem(clearHits, 'H');
+        trace.setMnemonic('T');
+        add(trace);
+        ButtonGroup modes = new ButtonGroup();
+        modes.add(traceOff);
+        modes.add(traceCurrent);
+        modes.add(traceAccumulate);
+        addItem(trace, traceOff, 'O');
+        addItem(trace, traceCurrent, 'C');
+        addItem(trace, traceAccumulate, 'A');
+        addItem(this, clearHits, 'H');
         addMenuListener(this);
         update();
     }
 
-    private void addItem(JMenuItem item, char mnemonic) {
+    private void addItem(JMenu menu, JMenuItem item, char mnemonic) {
         item.setMnemonic(mnemonic);
         item.addActionListener(this);
-        add(item);
+        menu.add(item);
     }
 
     private static EmulatorController controller() {
@@ -76,14 +90,18 @@ public final class EmulatorMenu extends JMenu implements ActionListener, MenuLis
 
     private void update() {
         EmulatorController c = controller();
-        boolean idle = !c.isBusy();
-        connect.setEnabled(idle && !c.isConnected());
+        boolean ready = !c.isBusy() && c.isConnected();
+        connect.setEnabled(!c.isBusy() && !c.isConnected());
         disconnect.setEnabled(c.isConnected());
-        upload.setEnabled(idle && c.isConnected());
-        openContents.setEnabled(idle && c.isConnected());
+        upload.setEnabled(ready);
+        fetch.setEnabled(ready);
+        compare.setEnabled(ready);
         live.setSelected(c.isLive());
-        trace.setSelected(c.isTrace());
-        accumulate.setSelected(c.isAccumulate());
+        TraceMode mode = c.getTraceMode();
+        traceOff.setSelected(mode == TraceMode.OFF);
+        traceCurrent.setSelected(mode == TraceMode.CURRENT);
+        traceAccumulate.setSelected(mode == TraceMode.ACCUMULATE);
+        clearHits.setEnabled(mode != TraceMode.OFF);
     }
 
     @Override
@@ -96,16 +114,20 @@ public final class EmulatorMenu extends JMenu implements ActionListener, MenuLis
             c.connect(parent);
         } else if (s == disconnect) {
             c.disconnect();
-        } else if (s == upload) {
-            c.upload(parent);
-        } else if (s == openContents) {
-            c.openContents(parent);
         } else if (s == live) {
             c.setLive(live.isSelected());
-        } else if (s == trace) {
-            c.setTrace(trace.isSelected());
-        } else if (s == accumulate) {
-            c.setAccumulate(accumulate.isSelected());
+        } else if (s == upload) {
+            c.upload(parent);
+        } else if (s == fetch) {
+            c.fetch(parent);
+        } else if (s == compare) {
+            c.compare(parent);
+        } else if (s == traceOff) {
+            c.setTraceMode(TraceMode.OFF);
+        } else if (s == traceCurrent) {
+            c.setTraceMode(TraceMode.CURRENT);
+        } else if (s == traceAccumulate) {
+            c.setTraceMode(TraceMode.ACCUMULATE);
         } else if (s == clearHits) {
             c.clearHits();
         }

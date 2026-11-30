@@ -93,6 +93,7 @@ public final class EmulatorSession {
     // Swing thread only
     private boolean live = true;
     private boolean trace;
+    private volatile int pendingBytes;
     private Listener listener;
     private Thread thread;
     private Timer timer;
@@ -159,6 +160,7 @@ public final class EmulatorSession {
 
     public void setLive(boolean live) {
         this.live = live;
+        countPending();
     }
 
     public void setTrace(boolean trace) {
@@ -187,6 +189,18 @@ public final class EmulatorSession {
         return bytesSent;
     }
 
+    // Bytes of the image the emulator doesn't have yet (edits held back while Live Updates are off), as of the last tick
+    public int getPendingBytes() {
+        return pendingBytes;
+    }
+
+    // Sends the edits held back while Live Updates are off, checksums included
+    public void sendNow() {
+        if (ended) return;
+        queueChanges();
+        pendingBytes = 0;
+    }
+
     public long getHitTotal() {
         return hits.getTotal();
     }
@@ -213,6 +227,7 @@ public final class EmulatorSession {
         }
 
         if (live) queueChanges();
+        countPending();
         if (trace && traceProblem != null) trace = false;
         int[] w = trace ? currentWindow(editor) : null;
         synchronized (lock) {
@@ -224,6 +239,11 @@ public final class EmulatorSession {
             for (int offset : batch) hits.hit(offset, now);
         }
         hits.refresh(now);
+    }
+
+    private void countPending() {
+        byte[] bin = rom.getBinary();
+        pendingBytes = live || ended || bin == null ? 0 : ImageSync.differing(bin, sent);
     }
 
     // Queues the bytes that changed since the last tick, checksums brought up to date

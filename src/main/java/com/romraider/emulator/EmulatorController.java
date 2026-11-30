@@ -25,22 +25,18 @@ import static javax.swing.JOptionPane.OK_CANCEL_OPTION;
 import static javax.swing.JOptionPane.OK_OPTION;
 import static javax.swing.JOptionPane.WARNING_MESSAGE;
 
+import java.awt.Color;
 import java.awt.Component;
 import java.awt.GridLayout;
 import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
-import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.text.MessageFormat;
-import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Date;
 import java.util.List;
 import java.util.ResourceBundle;
 
 import javax.swing.JComboBox;
-import javax.swing.JFileChooser;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
@@ -49,21 +45,66 @@ import javax.swing.Timer;
 
 import com.romraider.editor.ecu.ECUEditor;
 import com.romraider.editor.ecu.ECUEditorManager;
-import com.romraider.editor.ecu.OpenImageWorker;
 import com.romraider.maps.Rom;
 import com.romraider.util.ResourceUtil;
-import com.romraider.util.SettingsManager;
 
 /**
  * The editor's ROM emulator: connects one, links it to an open image and
  * keeps the menu's settings.  Used on the Swing thread; device I/O runs on
  * worker threads.
+ *
+ * A connected emulator is always linked to one open image: connecting ends
+ * with the two holding the same bytes, one way or the other, or with no
+ * connection.  The status bar shows how they stand (see Link).
  */
 public final class EmulatorController {
     private static final ResourceBundle rb = new ResourceUtil().getBundle(EmulatorController.class.getName());
     private static final EmulatorController INSTANCE = new EmulatorController();
-    private static final long OPEN_TIMEOUT_MS = 10 * 60 * 1000;
 
+    private static final Color IN_SYNC_COLOR = new Color(0xC8, 0xE6, 0xC9);
+    private static final Color PENDING_COLOR = new Color(0xFF, 0xD5, 0x4F);
+
+    // How the emulator and the editor's image stand to each other
+    public enum Link {
+        // No emulator, or one at work: connecting, reading, uploading
+        DISCONNECTED,
+        // The emulator holds the image as it is in the editor
+        IN_SYNC,
+        // Linked, with edits the emulator doesn't have yet (Live Updates are off)
+        PENDING
+    }
+
+    public enum TraceMode {
+        OFF,
+        // Marks fade: where the engine reads now
+        CURRENT,
+        // Marks stay: where it has read
+        ACCUMULATE
+    }
+
+    // What the controller needs from the editor and its user; tests put their own in
+    interface Host {
+        // The image the editor works on, or null
+        Rom selectedRom();
+
+        boolean isOpen(Rom rom);
+
+        // Asks with one button per option; the index picked, -1 for none
+        int choose(Component parent, String message, Object[] options);
+
+        boolean confirm(Component parent, String message);
+
+        // messageType as for JOptionPane
+        void say(Component parent, String message, int messageType);
+
+        void showStatus(String text, Color background, String toolTip, Runnable onClick);
+
+        void background(Runnable r);
+
+        void later(Runnable r);
+    }
+
+    private final Host host;
     private EmulatorDriver driver;
     private String port;
     private EmulatorSession session;
@@ -78,7 +119,19 @@ public final class EmulatorController {
     private long lastHitTime;
     private double hitRate;
 
+    private final Runnable statusClick = new Runnable() {
+        @Override
+        public void run() {
+            statusClicked(null);
+        }
+    };
+
     private EmulatorController() {
+        this(new EditorHost());
+    }
+
+    EmulatorController(Host host) {
+        this.host = host;
         statusTimer = new Timer(1000, new ActionListener() {
             @Override
             public void actionPerformed(ActionEvent e) {
@@ -134,6 +187,21 @@ public final class EmulatorController {
         return hitRate;
     }
 
+    public Link getLink() {
+        if (driver == null || session == null) return Link.DISCONNECTED;
+        return session.getPendingBytes() > 0 ? Link.PENDING : Link.IN_SYNC;
+    }
+
+    public TraceMode getTraceMode() {
+        if (!trace) return TraceMode.OFF;
+        return accumulate ? TraceMode.ACCUMULATE : TraceMode.CURRENT;
+    }
+
+    public void setTraceMode(TraceMode mode) {
+        setAccumulate(mode == TraceMode.ACCUMULATE);
+        setTrace(mode != TraceMode.OFF);
+    }
+
     public void setLive(boolean live) {
         this.live = live;
         if (session != null) session.setLive(live);
@@ -155,21 +223,19 @@ public final class EmulatorController {
         if (session != null) session.clearHits();
     }
 
-    // Asks for the device and port, connects and links the selected image
+    // Asks for the device and port and connects.  The selected image is linked: at once when the emulator
+    // holds it, else after the user chose which of the two takes the other's bytes.
     public void connect(final Component parent) {
         if (driver != null || busy != null) return;
-        final Rom rom = editor().getLastSelectedRom();
-        if (rom == null) {
-            JOptionPane.showMessageDialog(parent, rb.getString("NOIMAGE"), rb.getString("TITLE"), INFORMATION_MESSAGE);
-            return;
-        }
+        final Rom rom = selectedRom(parent);
+        if (rom == null) return;
 
         List<EmulatorDriver> drivers = drivers();
         JComboBox driverBox = new JComboBox();
         for (EmulatorDriver d : drivers) driverBox.addItem(d.getName());
         List<String[]> ports = SerialTransport.listPorts();
         if (ports.isEmpty()) {
-            JOptionPane.showMessageDialog(parent, rb.getString("NOPORTS"), rb.getString("TITLE"), WARNING_MESSAGE);
+            host.say(parent, rb.getString("NOPORTS"), WARNING_MESSAGE);
             return;
         }
         JComboBox portBox = new JComboBox();
@@ -198,7 +264,7 @@ public final class EmulatorController {
         final String portName = ports.get(portBox.getSelectedIndex())[0];
         lastPort = portName;
         setBusy(MessageFormat.format(rb.getString("CONNECTING"), portName));
-        background(new Runnable() {
+        host.background(new Runnable() {
             @Override
             public void run() {
                 Transport t = null;
@@ -206,19 +272,16 @@ public final class EmulatorController {
                     t = new SerialTransport(portName);
                     d.open(t, rom.getBinary().length);
                     final byte[] contents = readAll(d);
-                    later(new Runnable() {
+                    host.later(new Runnable() {
                         @Override
                         public void run() {
                             setBusy(null);
-                            driver = d;
-                            port = portName;
-                            statusTimer.start();
-                            connected(parent, rom, contents);
+                            opened(parent, d, portName, rom, contents);
                         }
                     });
                 } catch (final IOException e) {
                     if (t != null) t.close();
-                    later(new Runnable() {
+                    host.later(new Runnable() {
                         @Override
                         public void run() {
                             setBusy(null);
@@ -230,6 +293,14 @@ public final class EmulatorController {
         });
     }
 
+    // The emulator answered and its contents were read
+    void opened(Component parent, EmulatorDriver d, String portName, Rom rom, byte[] contents) {
+        driver = d;
+        port = portName;
+        statusTimer.start();
+        compared(parent, rom, contents, true);
+    }
+
     public void disconnect() {
         if (session != null) {
             try {
@@ -239,38 +310,87 @@ public final class EmulatorController {
             }
             session = null;
         }
-        if (driver != null) driver.close();
-        driver = null;
-        port = null;
-        statusTimer.stop();
-        updateStatus();
+        closed();
     }
 
     // Sends the selected image to the emulator and links it
     public void upload(Component parent) {
-        Rom rom = editor().getLastSelectedRom();
-        if (rom == null) {
-            JOptionPane.showMessageDialog(parent, rb.getString("NOIMAGE"), rb.getString("TITLE"), INFORMATION_MESSAGE);
-            return;
-        }
-        upload(parent, rom);
+        Rom rom = selectedRom(parent);
+        if (rom != null) upload(parent, rom);
     }
 
-    // Reads the emulator's image into a file and opens it
-    public void openContents(final Component parent) {
+    // Takes the emulator's contents into the selected image and links it.  The file changes only on Save.
+    public void fetch(final Component parent) {
+        final Rom rom = selectedRom(parent);
+        if (rom == null || !sizeFits(parent, rom)) return;
+        readThen(parent, new Reader() {
+            @Override
+            public void read(byte[] contents) {
+                if (!host.isOpen(rom)) {
+                    closed();
+                    return;
+                }
+                int differ = ImageSync.differing(rom.getBinary(), contents);
+                if (differ > 0 && !host.confirm(parent, MessageFormat.format(rb.getString("FETCHCONFIRM"),
+                        differ, rom.getFileName()))) {
+                    if (!leaveApart(parent, rom, contents)) {
+                        host.say(parent, rb.getString("APART"), WARNING_MESSAGE);
+                    }
+                    return;
+                }
+                adopt(parent, rom, contents);
+            }
+        });
+    }
+
+    // Reads the emulator and says how far it is from the selected image
+    public void compare(final Component parent) {
+        final Rom rom = selectedRom(parent);
+        if (rom == null || !sizeFits(parent, rom)) return;
+        readThen(parent, new Reader() {
+            @Override
+            public void read(byte[] contents) {
+                if (host.isOpen(rom)) {
+                    compared(parent, rom, contents, false);
+                } else {
+                    closed();
+                }
+            }
+        });
+    }
+
+    // Sends the edits held back while Live Updates are off
+    public void sendPending() {
+        if (session != null) session.sendNow();
+        updateStatus();
+    }
+
+    // The status bar's emulator field was clicked: do what it offers
+    public void statusClicked(Component parent) {
+        if (busy != null) return;
+        if (getLink() == Link.PENDING) sendPending();
+    }
+
+    private interface Reader {
+        void read(byte[] contents);
+    }
+
+    // Reads the emulator's whole image off the Swing thread.  The link is taken apart for the read; the reader
+    // links again or closes the connection.
+    private void readThen(final Component parent, final Reader reader) {
         final EmulatorDriver d = takeDriver(parent);
         if (d == null) return;
         setBusy(rb.getString("READING"));
-        background(new Runnable() {
+        host.background(new Runnable() {
             @Override
             public void run() {
                 try {
                     final byte[] contents = readAll(d);
-                    later(new Runnable() {
+                    host.later(new Runnable() {
                         @Override
                         public void run() {
                             setBusy(null);
-                            saveAndOpen(parent, contents);
+                            if (driver != null) reader.read(contents);
                         }
                     });
                 } catch (IOException e) {
@@ -280,107 +400,91 @@ public final class EmulatorController {
         });
     }
 
-    private void connected(Component parent, Rom rom, byte[] contents) {
-        byte[] bin = rom.getBinary();
-        int differ = 0;
-        for (int i = 0; i < bin.length; i++) if (bin[i] != contents[i]) differ++;
+    private Rom selectedRom(Component parent) {
+        Rom rom = host.selectedRom();
+        if (rom == null) host.say(parent, rb.getString("NOIMAGE"), INFORMATION_MESSAGE);
+        return rom;
+    }
+
+    private boolean sizeFits(Component parent, Rom rom) {
+        if (driver == null || rom.getBinary().length == driver.getImageSize()) return true;
+        host.say(parent, MessageFormat.format(rb.getString("WRONGSIZE"), driver.getImageSize(),
+                rom.getBinary().length), WARNING_MESSAGE);
+        return false;
+    }
+
+    // The emulator's contents are known: link when they are the image, else the user picks whose bytes count
+    private void compared(Component parent, Rom rom, byte[] contents, boolean connecting) {
+        int differ = ImageSync.differing(rom.getBinary(), contents);
         if (differ == 0) {
             link(parent, rom, contents);
+            if (!connecting) {
+                host.say(parent, MessageFormat.format(rb.getString("SAME"), rom.getFileName()),
+                        INFORMATION_MESSAGE);
+            }
             return;
         }
 
-        Object[] options = {rb.getString("UPLOAD"), rb.getString("OPENCONTENTS"), rb.getString("DISCONNECT")};
-        int choice = JOptionPane.showOptionDialog(parent,
-                MessageFormat.format(rb.getString("DIFFERS"), differ, rom.getFileName()),
-                rb.getString("TITLE"), JOptionPane.DEFAULT_OPTION, WARNING_MESSAGE, null, options, options[0]);
+        boolean canStayApart = !connecting && !live;
+        Object[] options = {rb.getString("UPLOAD"), rb.getString("FETCH"),
+                rb.getString(canStayApart ? "CANCEL" : "DISCONNECT")};
+        int choice = host.choose(parent, MessageFormat.format(rb.getString("DIFFERS"), differ,
+                rom.getFileName()), options);
         if (choice == 0) {
             upload(parent, rom);
         } else if (choice == 1) {
-            saveAndOpen(parent, contents);
+            adopt(parent, rom, contents);
+        } else if (canStayApart) {
+            link(parent, rom, contents);
         } else {
-            disconnect();
+            closed();
         }
     }
 
-    private void upload(final Component parent, final Rom rom) {
-        if (driver != null && rom.getBinary().length != driver.getImageSize()) {
-            JOptionPane.showMessageDialog(parent, MessageFormat.format(rb.getString("WRONGSIZE"),
-                    driver.getImageSize(), rom.getBinary().length), rb.getString("TITLE"), WARNING_MESSAGE);
-            return;
+    // Neither side takes the other's bytes.  With Live Updates off the link goes on with the image's edits
+    // held back, as before; with them on a link would send the difference at once, so the connection ends.
+    // False when it ended.
+    private boolean leaveApart(Component parent, Rom rom, byte[] contents) {
+        if (!live) {
+            link(parent, rom, contents);
+            return true;
         }
+        closed();
+        return false;
+    }
+
+    // Makes the open image what the emulator holds, then links the two
+    private void adopt(Component parent, Rom rom, byte[] contents) {
+        ImageSync.loadInto(rom, contents);
+        link(parent, rom, contents);
+    }
+
+    private void upload(final Component parent, final Rom rom) {
+        if (!sizeFits(parent, rom)) return;
         final EmulatorDriver d = takeDriver(parent);
         if (d == null) return;
         rom.updateChecksumsQuietly();
         final byte[] image = rom.getBinary().clone();
         setBusy(rb.getString("UPLOADING"));
-        background(new Runnable() {
+        host.background(new Runnable() {
             @Override
             public void run() {
                 try {
                     d.write(0, image, 0, image.length);
-                    later(new Runnable() {
+                    host.later(new Runnable() {
                         @Override
                         public void run() {
                             setBusy(null);
-                            if (editor().getImages().contains(rom)) link(parent, rom, image);
+                            if (host.isOpen(rom)) {
+                                link(parent, rom, image);
+                            } else {
+                                closed();
+                            }
                         }
                     });
                 } catch (IOException e) {
                     lostLater(parent, e);
                 }
-            }
-        });
-    }
-
-    private void saveAndOpen(final Component parent, final byte[] contents) {
-        File dir = SettingsManager.getSettings().getLastImageDir();
-        JFileChooser fc = new JFileChooser(dir);
-        fc.setSelectedFile(new File(dir, MessageFormat.format(rb.getString("FILENAME"),
-                new SimpleDateFormat("yyyyMMdd_HHmm").format(new Date()))));
-        if (fc.showSaveDialog(parent) != JFileChooser.APPROVE_OPTION) {
-            updateStatus();
-            return;
-        }
-        final File file = fc.getSelectedFile();
-        try {
-            FileOutputStream out = new FileOutputStream(file);
-            try {
-                out.write(contents);
-            } finally {
-                out.close();
-            }
-        } catch (IOException e) {
-            error(parent, e);
-            return;
-        }
-
-        final OpenImageWorker worker = new OpenImageWorker(file);
-        worker.addPropertyChangeListener(editor().getStatusPanel());
-        worker.execute();
-        setBusy(rb.getString("OPENING"));
-        background(new Runnable() {
-            @Override
-            public void run() {
-                Rom opened = null;
-                try {
-                    opened = worker.waitForAddedRom(OPEN_TIMEOUT_MS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-                final Rom rom = opened;
-                later(new Runnable() {
-                    @Override
-                    public void run() {
-                        setBusy(null);
-                        if (rom == null) {
-                            JOptionPane.showMessageDialog(parent,
-                                    MessageFormat.format(rb.getString("NOTOPENED"), file.getAbsolutePath()),
-                                    rb.getString("TITLE"), WARNING_MESSAGE);
-                        } else if (driver != null) {
-                            link(parent, rom, contents);
-                        }
-                    }
-                });
             }
         });
     }
@@ -399,8 +503,12 @@ public final class EmulatorController {
             public void ended(EmulatorSession s, IOException cause) {
                 if (s != session) return;
                 session = null;
-                if (cause != null) lost(parent, cause);
-                updateStatus();
+                if (cause != null) {
+                    lost(parent, cause);
+                } else {
+                    // The image was closed, and there is no emulator without one
+                    closed();
+                }
             }
         });
         updateStatus();
@@ -423,19 +531,21 @@ public final class EmulatorController {
     }
 
     private void lost(Component parent, IOException e) {
-        if (session != null) {
-            session = null;
-        }
+        session = null;
+        closed();
+        error(parent, e);
+    }
+
+    private void closed() {
         if (driver != null) driver.close();
         driver = null;
         port = null;
         statusTimer.stop();
         updateStatus();
-        error(parent, e);
     }
 
     private void lostLater(final Component parent, final IOException e) {
-        later(new Runnable() {
+        host.later(new Runnable() {
             @Override
             public void run() {
                 setBusy(null);
@@ -454,8 +564,13 @@ public final class EmulatorController {
         if (busy != null) return busy;
         if (driver == null) return "";
         String device = MessageFormat.format(rb.getString("DEVICEPORT"), driver.getDescription(), port);
-        if (session == null) return MessageFormat.format(rb.getString("STATUSNOIMAGE"), device);
-        String state = rb.getString(live ? "STATUSLIVE" : "STATUSPAUSED");
+        if (session == null) return device;
+        String state;
+        if (session.getPendingBytes() > 0) {
+            state = MessageFormat.format(rb.getString("STATUSPENDING"), session.getPendingBytes());
+        } else {
+            state = rb.getString(live ? "STATUSLIVE" : "STATUSPAUSED");
+        }
         String traceText;
         if (session.getTraceProblem() != null) {
             traceText = rb.getString("STATUSNOTRACE");
@@ -479,12 +594,29 @@ public final class EmulatorController {
             lastHitTime = now;
             if (session.getTraceProblem() != null && trace) trace = false;
         }
-        ECUEditor e = ECUEditorManager.getECUEditorWithoutCreation();
-        if (e != null) e.getStatusPanel().setEmulatorStatus(getStatusText());
+        Color color = null;
+        Runnable click = null;
+        String tip = null;
+        if (busy == null) {
+            switch (getLink()) {
+            case IN_SYNC:
+                color = IN_SYNC_COLOR;
+                tip = rb.getString(live ? "TIPLIVE" : "TIPPAUSED");
+                break;
+            case PENDING:
+                color = PENDING_COLOR;
+                click = statusClick;
+                tip = rb.getString("TIPPENDING");
+                break;
+            default:
+                break;
+            }
+        }
+        host.showStatus(getStatusText(), color, tip, click);
     }
 
     private void error(Component parent, IOException e) {
-        JOptionPane.showMessageDialog(parent, e.getMessage(), rb.getString("TITLE"), ERROR_MESSAGE);
+        host.say(parent, e.getMessage(), ERROR_MESSAGE);
     }
 
     private static byte[] readAll(EmulatorDriver d) throws IOException {
@@ -493,17 +625,56 @@ public final class EmulatorController {
         return b;
     }
 
-    private static ECUEditor editor() {
-        return ECUEditorManager.getECUEditor();
-    }
+    // The editor's window, its status bar and the user in front of it
+    private static final class EditorHost implements Host {
+        @Override
+        public Rom selectedRom() {
+            return ECUEditorManager.getECUEditor().getLastSelectedRom();
+        }
 
-    private static void background(Runnable r) {
-        Thread t = new Thread(r, "Emulator");
-        t.setDaemon(true);
-        t.start();
-    }
+        @Override
+        public boolean isOpen(Rom rom) {
+            return ECUEditorManager.getECUEditor().getImages().contains(rom);
+        }
 
-    private static void later(Runnable r) {
-        SwingUtilities.invokeLater(r);
+        @Override
+        public int choose(Component parent, String message, Object[] options) {
+            int choice = JOptionPane.showOptionDialog(window(parent), message, rb.getString("TITLE"),
+                    JOptionPane.DEFAULT_OPTION, WARNING_MESSAGE, null, options, options[0]);
+            return choice == JOptionPane.CLOSED_OPTION ? -1 : choice;
+        }
+
+        @Override
+        public boolean confirm(Component parent, String message) {
+            return JOptionPane.showConfirmDialog(window(parent), message, rb.getString("TITLE"), OK_CANCEL_OPTION,
+                    WARNING_MESSAGE) == OK_OPTION;
+        }
+
+        @Override
+        public void say(Component parent, String message, int messageType) {
+            JOptionPane.showMessageDialog(window(parent), message, rb.getString("TITLE"), messageType);
+        }
+
+        @Override
+        public void showStatus(String text, Color background, String toolTip, Runnable onClick) {
+            ECUEditor e = ECUEditorManager.getECUEditorWithoutCreation();
+            if (e != null) e.getStatusPanel().setEmulatorStatus(text, background, toolTip, onClick);
+        }
+
+        @Override
+        public void background(Runnable r) {
+            Thread t = new Thread(r, "Emulator");
+            t.setDaemon(true);
+            t.start();
+        }
+
+        @Override
+        public void later(Runnable r) {
+            SwingUtilities.invokeLater(r);
+        }
+
+        private static Component window(Component parent) {
+            return parent != null ? parent : ECUEditorManager.getECUEditorWithoutCreation();
+        }
     }
 }

@@ -20,12 +20,17 @@
 package com.romraider.swing;
 
 import java.awt.BorderLayout;
+import java.awt.Color;
+import java.awt.Cursor;
 import java.awt.Dimension;
 import java.awt.Font;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
 import java.beans.PropertyChangeEvent;
 import java.beans.PropertyChangeListener;
 import java.util.ResourceBundle;
 
+import javax.swing.BorderFactory;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JProgressBar;
@@ -39,6 +44,7 @@ public class JProgressPane extends JPanel implements PropertyChangeListener{
             JProgressPane.class.getName());
     JLabel label = new JLabel();
     private final JLabel emulatorLabel = new JLabel();
+    private Runnable emulatorClick;
     JProgressBar progressBar = new JProgressBar(JProgressBar.HORIZONTAL, 0, 100);
     String status = "ready";
     int percent = 0;
@@ -57,13 +63,36 @@ public class JProgressPane extends JPanel implements PropertyChangeListener{
         this.add(progressBar, BorderLayout.WEST);
         this.add(label, BorderLayout.CENTER);
         emulatorLabel.setFont(label.getFont());
+        emulatorLabel.setBorder(BorderFactory.createEmptyBorder(0, 6, 0, 6));
+        emulatorLabel.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                if (emulatorClick != null) emulatorClick.run();
+            }
+        });
         this.add(emulatorLabel, BorderLayout.EAST);
 
     }
 
     // The ROM emulator's state, kept apart from the changing status text
     public void setEmulatorStatus(String status) {
-        emulatorLabel.setText(status.isEmpty() ? "" : status + " ");
+        setEmulatorStatus(status, null, null, null);
+    }
+
+    /**
+     * The ROM emulator's state as a field of its own: the background colour
+     * says how it stands (null for none), and a click runs the action the
+     * text offers (null for none).
+     */
+    public void setEmulatorStatus(String status, Color background, String toolTip, Runnable onClick) {
+        emulatorLabel.setText(status.isEmpty() ? "" : status);
+        emulatorLabel.setOpaque(background != null && !status.isEmpty());
+        emulatorLabel.setBackground(background);
+        emulatorLabel.setForeground(background == null ? label.getForeground() : Color.BLACK);
+        emulatorLabel.setToolTipText(status.isEmpty() ? null : toolTip);
+        emulatorLabel.setCursor(onClick == null ? Cursor.getDefaultCursor()
+                : Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        emulatorClick = onClick;
     }
 
     public void update(String status, int percent) {

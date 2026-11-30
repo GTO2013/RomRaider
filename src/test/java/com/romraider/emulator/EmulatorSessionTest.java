@@ -146,6 +146,37 @@ public class EmulatorSessionTest {
     }
 
     @Test
+    public void heldBackEditsAreCountedAndGoOutOnRequest() throws Exception {
+        session.setLive(false);
+        step();
+        assertEquals(0, session.getPendingBytes());
+
+        map().get3dData()[0][0].setBinValue(77);
+        map().get3dData()[2][2].setBinValue(78);
+        step();
+        assertEquals(2, session.getPendingBytes());
+        assertEquals(1, dev.mem[0x356]);
+
+        session.sendNow();
+        assertEquals(0, session.getPendingBytes());
+        session.ioStep(0);
+        assertEquals(77, dev.mem[0x356]);
+        assertEquals(78, dev.mem[0x356 + 8]);
+        // With their checksum, like a live edit
+        assertArrayEquals(rom.getBinary(), dev.mem);
+        step();
+        assertEquals(0, session.getPendingBytes());
+        assertFalse(session.isLive());
+    }
+
+    @Test
+    public void liveEditsAreNeverPending() throws Exception {
+        map().get3dData()[0][0].setBinValue(77);
+        session.tick();
+        assertEquals(0, session.getPendingBytes());
+    }
+
+    @Test
     public void nearbyChangesShareAWrite() {
         byte[] a = new byte[0x100];
         byte[] b = new byte[0x100];
