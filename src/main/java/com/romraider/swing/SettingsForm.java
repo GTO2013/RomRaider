@@ -25,6 +25,7 @@ import static javax.swing.JOptionPane.showMessageDialog;
 
 import java.awt.Color;
 import java.awt.Dimension;
+import java.awt.FlowLayout;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseListener;
 import java.text.MessageFormat;
@@ -49,6 +50,7 @@ import javax.swing.border.TitledBorder;
 import com.romraider.Settings;
 import com.romraider.editor.ecu.ECUEditor;
 import com.romraider.editor.ecu.ECUEditorManager;
+import com.romraider.mcp.McpServer;
 import com.romraider.util.ResourceUtil;
 import com.romraider.util.SettingsManager;
 
@@ -159,6 +161,9 @@ public class SettingsForm extends JFrame implements MouseListener {
         }
 
         cbScaleHeaderAndData.setSelected(settings.isScaleHeadersAndData());
+
+        mcpEnabled.setSelected(settings.isMcpEnabled());
+        mcpPort.setText(String.valueOf(settings.getMcpPort()));
     }
 
     // <editor-fold defaultstate="collapsed" desc=" Generated Code ">//GEN-BEGIN:initComponents
@@ -457,6 +462,14 @@ public class SettingsForm extends JFrame implements MouseListener {
         settingsTabbedPane.addTab(rb.getString("TABCLIP"), jPanelClipboard);
         settingsTabbedPane.addTab(rb.getString("TABICON"), jPanelIcons);
         settingsTabbedPane.addTab(rb.getString("TABSCAL"), jPanelScale);
+
+        mcpEnabled = new JCheckBox(rb.getString("MCPENABLE"));
+        mcpPort = new JTextField(6);
+        JPanel jPanelMcp = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        jPanelMcp.add(mcpEnabled);
+        jPanelMcp.add(new JLabel(rb.getString("MCPPORT")));
+        jPanelMcp.add(mcpPort);
+        settingsTabbedPane.addTab(rb.getString("TABMCP"), jPanelMcp);
 
         this.cbScaleHeaderAndData = new JCheckBox(rb.getString("SCLHEADER"));
         this.cbScaleHeaderAndData.setToolTipText(rb.getString("SCLHEADERTT"));
@@ -1034,6 +1047,14 @@ public class SettingsForm extends JFrame implements MouseListener {
         }
 
         getSettings().setDefaultScale(comboBoxDefaultScale.getSelectedItem().toString());
+
+        try {
+            getSettings().setMcpPort(Integer.parseInt(mcpPort.getText().trim()));
+        } catch (NumberFormatException ex) {
+            mcpPort.setText(String.valueOf(getSettings().getMcpPort()));
+        }
+        getSettings().setMcpEnabled(mcpEnabled.isSelected());
+        McpServer.getInstance().applySettings(getSettings());
     }
 
     private Settings getSettings()
@@ -1150,4 +1171,6 @@ public class SettingsForm extends JFrame implements MouseListener {
     private javax.swing.JCheckBox localeFormatCheckBox;
     private String oldLocale;
     private javax.swing.JCheckBox chckbxSortTree;
+    private JCheckBox mcpEnabled;
+    private JTextField mcpPort;
 }

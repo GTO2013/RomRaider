@@ -511,6 +511,11 @@ public abstract class Table implements Serializable, Comparable<Table> {
         }
     }
 
+    // Null if the table has no presets
+    public PresetManager getPresetManager() {
+        return presetManager;
+    }
+
     //Don't check for duplicate names, just add
     public void setPresetValues(String name, String value) {
     	if(presetManager == null) presetManager = new PresetManager(this);
