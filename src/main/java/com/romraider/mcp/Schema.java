@@ -45,6 +45,15 @@ final class Schema {
         return this;
     }
 
+    Schema otherRom() {
+        JsonObject rom = new JsonObject()
+                .add("type", new JsonArray().add("string").add("integer"))
+                .add("description", "ROM to compare against, referenced like rom. "
+                        + "Defaults to the other ROM when exactly two are open.");
+        properties.add("other_rom", rom);
+        return this;
+    }
+
     Schema string(String name, String description, boolean isRequired) {
         return prop(name, "string", description, isRequired);
     }

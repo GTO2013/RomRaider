@@ -36,6 +36,7 @@ final class ToolRegistry {
         ToolRegistry registry = new ToolRegistry();
         RomTools.register(registry);
         TableTools.register(registry);
+        CompareTools.register(registry);
         DefinitionTools.register(registry);
         BinaryTools.register(registry);
         EmulatorTools.register(registry);

@@ -116,7 +116,7 @@ final class TableJson {
         return json;
     }
 
-    private static JsonArray values(Table table, boolean raw) {
+    static JsonArray values(Table table, boolean raw) {
         JsonArray values = new JsonArray();
         for (DataCell cell : table.getData()) {
             values.add(value(cell, raw));

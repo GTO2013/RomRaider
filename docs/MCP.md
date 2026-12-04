@@ -20,6 +20,7 @@ http://127.0.0.1:23273/mcp
 |---|---|
 | ROMs | `roms_list`, `rom_info`, `rom_open`, `rom_save`, `rom_close` |
 | Tables | `tables_list`, `table_info`, `table_read`, `table_query`, `table_write`, `table_edit`, `table_revert`, `table_set_revert_point`, `table_modified`, `table_open`, `table_switch`, `editor_selection` |
+| Compare | `table_compare`, `roms_compare` |
 | Definitions | `table_probe`, `table_add`, `table_update`, `table_remove`, `definition_export` |
 | Bytes | `bytes_write`, `unmapped_regions` |
 
@@ -33,6 +34,11 @@ http://127.0.0.1:23273/mcp
   `table_info` returns an existing table in that format. The spec becomes a definition `<table>`
   element, so `definition_export` writes exactly what was added: `mode: "changes"` writes only the
   added, changed or removed tables, `mode: "full"` the whole definition document.
+- Comparing takes `rom` as the baseline and `other_rom` (the other one when exactly two are open);
+  differences are always `other_rom` minus `rom`. `roms_compare` lists the tables that differ,
+  matched by name, so ROMs with different definitions compare too. `table_compare` returns the
+  differences of one table shaped like `table_read` values, by cell or, when the sizes differ, at
+  `rom`'s axis values looked up in `other_rom`'s table. `show` opens the editor's compare view.
 - `rom_open` takes an optional `definition` file to match against instead of the configured ones.
 - Dialogs that would block a call (bad checksum, bad scaling, missing definition) are returned as
   warnings instead.

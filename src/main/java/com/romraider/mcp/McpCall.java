@@ -124,14 +124,27 @@ final class McpCall {
             throw new McpException("Several ROMs are open, pass 'rom'");
         }
 
-        JsonValue ref = args.get("rom");
+        return findRom(roms, "rom");
+    }
+
+    // The ROM to compare against: other_rom, or the one not chosen when exactly two are open
+    Rom getOtherRom(Rom rom) throws McpException {
+        Vector<Rom> roms = ECUEditorManager.getECUEditor().getImages();
+        if (has("other_rom")) return findRom(roms, "other_rom");
+        if (roms.size() == 2) return roms.get(0) == rom ? roms.get(1) : roms.get(0);
+        throw new McpException(roms.size() < 2 ? "Open a second ROM to compare against"
+                : "Several ROMs are open, pass 'other_rom'");
+    }
+
+    private Rom findRom(Vector<Rom> roms, String argument) throws McpException {
+        JsonValue ref = args.get(argument);
         if (ref.isNumber()) {
             int index = ref.asInt();
             if (index < 0 || index >= roms.size()) throw new McpException("No ROM with index " + index);
             return roms.get(index);
         }
 
-        String name = getString("rom");
+        String name = getString(argument);
         for (Rom rom : roms) {
             if (rom.getFileName().equalsIgnoreCase(name)
                     || rom.getFullFileName().getAbsolutePath().equalsIgnoreCase(name)
