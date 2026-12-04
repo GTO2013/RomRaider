@@ -589,12 +589,24 @@ public class Rom extends DefaultMutableTreeNode implements Serializable  {
         return correctChecksums;
     }
 
-    public int updateChecksum() {
+    // The cells stored at a file offset, of every table that has one there
+    public LinkedList<DataCell> getCellsAt(int fileOffset) {
+        LinkedList<DataCell> cells = byteCellMapping.get(fileOffset);
+        return cells == null ? new LinkedList<DataCell>() : cells;
+    }
+
+    // Brings the checksums up to date without a status message, returns how many changed
+    public int updateChecksumsQuietly() {
         int updatedCs = 0;
 
         for(ChecksumManager cm: checksumManagers) {
             updatedCs += cm.update(binData);
         }
+        return updatedCs;
+    }
+
+    public int updateChecksum() {
+        int updatedCs = updateChecksumsQuietly();
 
         ECUEditorManager.getECUEditor().getStatusPanel().setStatus(
                 String.format(rb.getString("CHECKSUMFIXED"), updatedCs, getTotalAmountOfChecksums()));
